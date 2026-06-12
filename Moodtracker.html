@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width,initial-scale=1" />
+	<title>Mood Tracker</title>
+	<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+	<style>
+		body{font-family:system-ui,Segoe UI,Arial;margin:20px}
+		h1{margin-bottom:6px}
+		#mood-grid{display:flex;gap:10px;margin-bottom:12px}
+		#mood-grid button{padding:12px 18px;font-size:18px;border-radius:8px;border:1px solid #ccc;cursor:pointer}
+		#mood-grid button[disabled]{opacity:0.4;cursor:not-allowed}
+		#controls{display:flex;gap:12px;align-items:center;margin-bottom:10px}
+		#stats{margin-top:12px}
+		.small{font-size:0.9rem;color:#555}
+		#push-gh{margin-left:8px}
+		canvas{max-width:900px;width:100%;height:320px}
+	</style>
+</head>
+<body>
+	<h1>Mood tracker — public viewable, private edits</h1>
+	<p class="small">Only someone who enables editing (with their GitHub token + repo) can push data to the repository. Others can still view the published page and stats.</p>
+
+	<div id="controls">
+		<div id="mood-grid">
+			<button data-value="1" title=":-)" id="btn-happy">:-)</button>
+			<button data-value="0" title="B-)" id="btn-cool">B-)</button>
+			<button data-value="-1" title=":-C" id="btn-sad">:-C</button>
+		</div>
+
+		<div>
+			<button id="enable-edit">Enable Editing (enter GitHub info)</button>
+			<button id="load-gh">Load from GitHub</button>
+			<button id="push-gh">Push to GitHub</button>
+		</div>
+	</div>
+
+	<canvas id="moodChart"></canvas>
+
+	<div id="stats"></div>
+
+	<script>
+		// Simple mood tracker: stores locally and can optionally push to GitHub
+		const moodsKey = 'moods_v1';
+		const ghKey = 'mood_gh_config';
+		let moods = [];
+		const mapping = { '1':1, '0':0, '-1':-1 };
+
+		// DOM
+		const btns = document.querySelectorAll('#mood-grid button');
+		const enableBtn = document.getElementById('enable-edit');
+		const pushBtn = document.getElementById('push-gh');
+		const loadGhBtn = document.getElementById('load-gh');
+		const statsEl = document.getElementById('stats');
+
+		btns.forEach(b=>b.addEventListener('click', ()=>{
+			if(b.disabled) return;
+			const v = Number(b.dataset.value);
+			addMood(v);
+		}));
+
+		enableBtn.addEventListener('click', async ()=>{
+			const cfg = await promptForGhConfig();
+			if(cfg){
+				localStorage.setItem(ghKey, JSON.stringify(cfg));
+				alert('GitHub config saved locally. Buttons enabled.');
+				setEditingEnabled(true);
+			}
+		});
+
+		loadGhBtn.addEventListener('click', async ()=>{
+			const cfg = getGhConfig();
+			if(!cfg){
+				alert('No GitHub config found. Use "Enable Editing" to enter repo info, or publish a public moods.json and use its raw URL.');
+				return;
+			}
+			await loadFromGitHub(cfg, true);
+		});
+
+		pushBtn.addEventListener('click', async ()=>{
+			const cfg = getGhConfig();
+			if(!cfg){ alert('Enable editing first'); return; }
+			try{ await pushToGitHub(cfg); alert('Pushed moods to GitHub'); }
+			catch(err){ alert('Push failed: '+err.message); console.error(err); }
+		});
+
+		// Chart
+		const ctx = document.getElementById('moodChart').getContext('2d');
+		const chart = new Chart(ctx, {
+			type: 'line',
+			data: { labels: [], datasets: [{ label: 'Mood', data: [], fill:false, borderColor:'#0b84ff', tension:0.2 }] },
+			options: { scales:{ y:{min:-1,max:1,ticks:{stepSize:1}} }, plugins:{legend:{display:false}} }
+		});
+
+		function updateChart(){
+			const labels = moods.map(m => (new Date(m.date)).toLocaleDateString());
+			const data = moods.map(m => m.value);
+			chart.data.labels = labels;
+			chart.data.datasets[0].data = data;
+			chart.update();
+		}
+
+		function updateStats(){
+			if(!moods.length){ statsEl.innerHTML = '<div class="small">No data yet</div>'; return; }
+			const last = moods[moods.length-1];
+			const counts = moods.reduce((acc,m)=>{ acc[m.value] = (acc[m.value]||0)+1; return acc; }, {});
+			const avg = (moods.reduce((s,m)=>s+m.value,0)/moods.length).toFixed(2);
+			statsEl.innerHTML = `
+				<div><strong>Current (last):</strong> ${valueToEmoji(last.value)} — <span class="small">${new Date(last.date).toLocaleString()}</span></div>
+				<div class="small">Counts: happy=${counts[1]||0}, cool=${counts[0]||0}, sad=${counts[-1]||0} • Average=${avg}</div>
+			`;
+		}
+
+		function valueToEmoji(v){ if(v==1) return ':-)'; if(v==0) return 'B-)'; return ':-C'; }
+
+		function addMood(value){
+			const entry = { date: (new Date()).toISOString(), value: Number(value) };
+			moods.push(entry);
+			saveLocal();
+			updateChart(); updateStats();
+		}
+
+		function saveLocal(){ localStorage.setItem(moodsKey, JSON.stringify(moods)); }
+		function loadLocal(){ const raw = localStorage.getItem(moodsKey); moods = raw ? JSON.parse(raw) : []; }
+
+		// GitHub helpers (use with caution: PAT in browser is sensitive)
+		function getGhConfig(){ const s = localStorage.getItem(ghKey); return s?JSON.parse(s):null; }
+
+		async function promptForGhConfig(){
+			const owner = prompt('GitHub owner (username or org):'); if(!owner) return null;
+			const repo = prompt('GitHub repo name:'); if(!repo) return null;
+			const path = prompt('Path for moods file (e.g. data/moods.json):','moods.json'); if(!path) return null;
+			const branch = prompt('Branch to use:','main'); if(!branch) return null;
+			const token = prompt('Personal Access Token (scopes: repo). Keep this secret!'); if(!token) return null;
+			return { owner, repo, path, branch, token };
+		}
+
+		async function loadFromGitHub(cfg, useApi){
+			const { owner, repo, path, branch, token } = cfg;
+			if(!useApi){
+				const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${path}`;
+				const r = await fetch(rawUrl);
+				if(!r.ok) throw new Error('Raw fetch failed: '+r.status);
+				const json = await r.json();
+				moods = json; saveLocal(); updateChart(); updateStats();
+				return;
+			}
+			// use API (private repo) — get content
+			const url = `https://api.github.com/repos/${owner}/${repo}/contents/${path}?ref=${branch}`;
+			const res = await fetch(url, { headers: { Authorization: 'token '+token, Accept: 'application/vnd.github.v3+json' } });
+			if(!res.ok) throw new Error('GitHub API load failed: '+res.status);
+			const body = await res.json();
+			const content = body.content && body.encoding === 'base64' ? atob(body.content) : body;
+			moods = typeof content === 'string' ? JSON.parse(content) : body;
+			saveLocal(); updateChart(); updateStats();
+		}
+
+		async function pushToGitHub(cfg){
+			const { owner, repo, path, branch, token } = cfg;
+			const apiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${path}`;
+			// try to get existing file to obtain sha
+			const getRes = await fetch(apiUrl + `?ref=${branch}`, { headers:{ Authorization: 'token '+token, Accept:'application/vnd.github.v3+json' } });
+			let sha = null;
+			if(getRes.ok){ const j = await getRes.json(); sha = j.sha; }
+			const body = {
+				message: `Update moods: ${new Date().toISOString()}`,
+				content: btoa(unescape(encodeURIComponent(JSON.stringify(moods, null, 2)))),
+				branch
+			};
+			if(sha) body.sha = sha;
+			const putRes = await fetch(apiUrl, { method:'PUT', headers:{ Authorization:'token '+token, Accept:'application/vnd.github.v3+json', 'Content-Type':'application/json' }, body: JSON.stringify(body) });
+			if(!putRes.ok){ const text = await putRes.text(); throw new Error('PUT failed: '+putRes.status+' '+text); }
+			return await putRes.json();
+		}
+
+		function setEditingEnabled(enabled){ btns.forEach(b=>b.disabled = !enabled); }
+
+		// bootstrap
+		(function(){
+			loadLocal();
+			const gh = getGhConfig();
+			setEditingEnabled(!!gh);
+			updateChart(); updateStats();
+		})();
+	</script>
+</body>
+</html>
